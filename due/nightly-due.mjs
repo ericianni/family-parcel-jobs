@@ -21,6 +21,53 @@ export function dueLine(due) {
 
 export const FAIL_LINE = JSON.stringify({ event: "fail", code: "db_error", job: "nightly" });
 export const MISSING_LINE = JSON.stringify({ event: "fail", code: "missing_config", job: "nightly" });
+export const CONNECT_TIMEOUT_MS = 20_000;
+export const CONNECT_ATTEMPTS = 3;
+export const CONNECT_PAUSE_MS = 1_000;
+
+export function failLine(code) {
+  return JSON.stringify({ event: "fail", code, job: "nightly" });
+}
+
+/** A label safe to print. Never the message, the host, or the connection string. */
+function errorCode(error) {
+  if (!error || typeof error !== "object") return "";
+  if (typeof error.code === "string") return error.code;
+  if (Array.isArray(error.errors)) {
+    for (const inner of error.errors) {
+      if (inner && typeof inner.code === "string") return inner.code;
+    }
+  }
+  return "";
+}
+
+export function safeDbErrorCode(error) {
+  const code = errorCode(error);
+  if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EHOSTUNREACH" || code === "EAI_AGAIN") {
+    return "connection_refused";
+  }
+  if (code === "ETIMEDOUT" || code === "ECONNABORTED" || code === "ECONNRESET") return "connection_timeout";
+  if (/^[0-9A-Z]{5}$/.test(code)) return code.slice(0, 2);
+  const message = error && typeof error === "object" && typeof error.message === "string" ? error.message : "";
+  if (/timeout/i.test(message)) return "connection_timeout";
+  return "db_error";
+}
+
+export async function connectWithRetry(connect, options = {}) {
+  const attempts = options.attempts ?? CONNECT_ATTEMPTS;
+  const pauseMs = options.pauseMs ?? CONNECT_PAUSE_MS;
+  const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  let last;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await connect();
+    } catch (error) {
+      last = error;
+      if (attempt + 1 < attempts) await sleep(pauseMs);
+    }
+  }
+  throw last;
+}
 
 function asBool(value, fallback) {
   if (typeof value === "boolean") return value;
@@ -80,12 +127,24 @@ export async function main() {
   try {
     const { default: pg } = await import("pg");
     const local = /localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL);
-    client = new pg.Client({
-      connectionString: process.env.DATABASE_URL,
-      connectionTimeoutMillis: 10000,
-      ssl: local ? undefined : { rejectUnauthorized: false },
+    client = await connectWithRetry(async () => {
+      const next = new pg.Client({
+        connectionString: process.env.DATABASE_URL,
+        connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+        ssl: local ? undefined : { rejectUnauthorized: false },
+      });
+      try {
+        await next.connect();
+      } catch (error) {
+        try {
+          await next.end();
+        } catch {
+          // A failed disconnect must not print the connection text.
+        }
+        throw error;
+      }
+      return next;
     });
-    await client.connect();
     const due = await evaluateDue(
       async (sql, params) => {
         const result = await client.query(sql, params);
@@ -96,8 +155,8 @@ export async function main() {
     );
     publish(due);
     return 0;
-  } catch {
-    emit(FAIL_LINE);
+  } catch (error) {
+    emit(failLine(safeDbErrorCode(error)));
     return 1;
   } finally {
     try {
